@@ -13,7 +13,9 @@ from config import (
     DEFAULT_FSN_COLUMN,
     DEFAULT_HEADLESS,
     DEFAULT_SAVE_EVERY,
+    PAGE_CLOSE_TIMEOUT_S,
     PAGE_TIMEOUT_MS,
+    PER_FSN_WALL_TIMEOUT_S,
     PROJECT_DIR,
     RENDER_SETTLE_MS,
     RETRY_COUNT,
@@ -77,6 +79,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--resume", type=parse_bool, default=False, help="Skip FSNs already present in output.")
     parser.add_argument("--save-every", type=int, default=DEFAULT_SAVE_EVERY, help="Write progress every N results.")
     parser.add_argument("--retries", type=int, default=RETRY_COUNT, help="Retry misses/errors this many times.")
+    parser.add_argument(
+        "--per-fsn-timeout",
+        type=int,
+        default=PER_FSN_WALL_TIMEOUT_S,
+        help="Wall-clock timeout in seconds for a single FSN including all retries.",
+    )
     return parser.parse_args(argv)
 
 
@@ -156,6 +164,13 @@ async def maybe_save_debug(
     return replace(result, debug_path=debug_path)
 
 
+async def close_page_safely(page: Any) -> None:
+    try:
+        await asyncio.wait_for(page.close(), timeout=PAGE_CLOSE_TIMEOUT_S)
+    except (asyncio.TimeoutError, Exception):
+        pass
+
+
 async def scrape_attempt(
     context: Any,
     fsn: str,
@@ -195,7 +210,31 @@ async def scrape_attempt(
         )
         return await maybe_save_debug(page, fsn, attempt, result, extraction, debug)
     finally:
-        await page.close()
+        await close_page_safely(page)
+
+
+async def _scrape_one_fsn_inner(
+    context: Any,
+    fsn: str,
+    debug: bool,
+    retries: int,
+) -> Any:
+    from models import ScrapeResult
+
+    last_result: Any | None = None
+    total_attempts = max(1, retries + 1)
+    for attempt in range(1, total_attempts + 1):
+        last_result = await scrape_attempt(context, fsn, attempt, debug)
+        if last_result.status in {STATUS_FOUND, STATUS_PARTIAL}:
+            return last_result
+        if last_result.status not in {STATUS_TIMEOUT, STATUS_ERROR, STATUS_UNCERTAIN}:
+            return last_result
+    return last_result or ScrapeResult.blank(
+        fsn=fsn,
+        status=STATUS_ERROR,
+        reason="no scrape attempts completed",
+        scraped_at=utc_now(),
+    )
 
 
 async def scrape_one_fsn(
@@ -204,24 +243,23 @@ async def scrape_one_fsn(
     semaphore: asyncio.Semaphore,
     debug: bool,
     retries: int,
+    per_fsn_timeout_s: int,
 ) -> Any:
     from models import ScrapeResult
 
     async with semaphore:
-        last_result: Any | None = None
-        total_attempts = max(1, retries + 1)
-        for attempt in range(1, total_attempts + 1):
-            last_result = await scrape_attempt(context, fsn, attempt, debug)
-            if last_result.status in {STATUS_FOUND, STATUS_PARTIAL}:
-                return last_result
-            if last_result.status not in {STATUS_TIMEOUT, STATUS_ERROR, STATUS_UNCERTAIN}:
-                return last_result
-        return last_result or ScrapeResult.blank(
-            fsn=fsn,
-            status=STATUS_ERROR,
-            reason="no scrape attempts completed",
-            scraped_at=utc_now(),
-        )
+        try:
+            return await asyncio.wait_for(
+                _scrape_one_fsn_inner(context, fsn, debug, retries),
+                timeout=per_fsn_timeout_s,
+            )
+        except asyncio.TimeoutError:
+            return ScrapeResult.blank(
+                fsn=fsn,
+                status=STATUS_TIMEOUT,
+                reason="scrape wall-clock timeout",
+                scraped_at=utc_now(),
+            )
 
 
 def print_result(completed: int, total: int, result: Any) -> None:
@@ -248,6 +286,7 @@ async def run_scraper(
     concurrency: int,
     retries: int,
     save_every: int,
+    per_fsn_timeout_s: int,
 ) -> dict[str, Any]:
     from io_excel import write_results_to_workbook
     from playwright.async_api import async_playwright
@@ -282,7 +321,9 @@ async def run_scraper(
 
         try:
             tasks = [
-                asyncio.create_task(scrape_one_fsn(context, fsn, semaphore, debug, retries))
+                asyncio.create_task(
+                    scrape_one_fsn(context, fsn, semaphore, debug, retries, per_fsn_timeout_s)
+                )
                 for fsn in pending
             ]
             for task in asyncio.as_completed(tasks):
@@ -292,7 +333,13 @@ async def run_scraper(
                 print_result(completed, total, result)
 
                 if save_every > 0 and completed % save_every == 0:
-                    write_results_to_workbook(input_path, output_path_value, results, fsn_column)
+                    await asyncio.to_thread(
+                        write_results_to_workbook,
+                        input_path,
+                        output_path_value,
+                        results,
+                        fsn_column,
+                    )
                     print(f"Progress saved: {output_path_value}", flush=True)
         finally:
             await context.close()
@@ -317,6 +364,7 @@ async def main() -> None:
     concurrency = max(1, int(args.concurrency))
     save_every = max(0, int(args.save_every))
     retries = max(0, int(args.retries))
+    per_fsn_timeout_s = max(1, int(args.per_fsn_timeout))
 
     input_df = read_input_excel(input_path, args.fsn_column)
     fsns = unique_fsns(input_df, args.fsn_column, args.limit)
@@ -333,7 +381,8 @@ async def main() -> None:
     print(f"Unique FSNs: {len(fsns)} | Valid: {len(valid_fsns)} | Invalid: {len(invalid_results)}", flush=True)
     print(
         f"Headless: {args.headless} | Debug: {args.debug} | "
-        f"Concurrency: {concurrency} | Retries: {retries} | Resume: {args.resume}",
+        f"Concurrency: {concurrency} | Retries: {retries} | Resume: {args.resume} | "
+        f"Per-FSN timeout: {per_fsn_timeout_s}s",
         flush=True,
     )
 
@@ -348,6 +397,7 @@ async def main() -> None:
         concurrency=concurrency,
         retries=retries,
         save_every=save_every,
+        per_fsn_timeout_s=per_fsn_timeout_s,
     )
 
     write_results_to_workbook(input_path, out_path, results, args.fsn_column)

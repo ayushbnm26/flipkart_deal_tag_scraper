@@ -40,6 +40,11 @@ RENDER_SETTLE_MS = 2_500
 RETRY_RENDER_SETTLE_MS = 5_000
 RETRY_COUNT = 2
 
+# Worst case per attempt: goto(30s) + render waits(60s) + settle(5s) + 2x evaluate(60s) ~ 155s.
+# With retries=2 -> 3 attempts ~ 465s; add cleanup buffer.
+PER_FSN_WALL_TIMEOUT_S = 540
+PAGE_CLOSE_TIMEOUT_S = 10
+
 DEBUG_ROOT = Path(os.environ.get("FKT_DEBUG_ROOT", PROJECT_DIR / "debug_artifacts"))
 
 USER_AGENT = (

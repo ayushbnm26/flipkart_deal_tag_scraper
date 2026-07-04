@@ -1,0 +1,1 @@
+python flipkart_deal_tag_scraper.py --input "C:\Projects\fkt_deal_tag_scraper\All SKUs Flipkart for deal Tags.xlsx" --output "C:\Users\ayush\Desktop\flipkart_deal_tag_result_full_v5.xlsx" --fsn-column FSN --headless true --debug false --concurrency 4 --retries 2 --save-every 10
